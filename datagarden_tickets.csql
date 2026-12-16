@@ -19,6 +19,8 @@ with tickets as (
     where lower(t.group_name) like '%fluig%'
       and t.mdmDeleted = false
       and t.ticket_status in ('solved', 'closed')
+      -- "task" = pedido executado pela equipe (ex.: Cloud), sem orientacao reaproveitavel.
+      and coalesce(t.type, '') <> 'task'
       and timestamp(t.date_created) >= timestamp_sub(current_timestamp(), interval 730 day)
     qualify row_number() over (partition by t.ticket_id order by t.mdmCounterForEntity desc) = 1
 ),
@@ -64,7 +66,17 @@ comments_raw as (
     qualify row_number() over (partition by c.comment_id order by c._ingestionDatetime desc) = 1
 ),
 
--- Limpeza: corta historico de e-mail citado e assinatura, mascara dados pessoais.
+-- Limpeza: entidades HTML, historico de e-mail citado, cumprimento (com nome do cliente),
+-- assinatura e dados pessoais.
+comments_decoded as (
+    select
+        ticket_id, comment_id, created_at, is_agent,
+        regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(body,
+            r'&nbsp;|&#160;', ' '), r'&amp;', '&'), r'&lt;', '<'), r'&gt;', '>'), r'&quot;', '"'),
+            r'&#?\w{2,8};', ' ') as body
+    from comments_raw
+),
+
 comments_clean as (
     select
         ticket_id, comment_id, created_at, is_agent,
@@ -76,9 +88,21 @@ comments_clean as (
                   regexp_replace(
                     regexp_replace(
                       regexp_replace(
-                        regexp_replace(body,
-                          r'(?is)\n\s*(em .{5,120} escreveu:|-{3,}\s*original message|-{3,}\s*mensagem original|de:\s[^\n]*\n\s*enviad[oa]).*$', ''),
-                        r'(?is)\n\s*(atenciosamente|att\.?,?|cordialmente)\s*[,.]?\s*\n.*$', ''),
+                        regexp_replace(
+                          regexp_replace(
+                            regexp_replace(
+                              regexp_replace(body,
+                                r'(?is)\n\s*(em .{5,120} escreveu:|-{3,}\s*original message|-{3,}\s*mensagem original|de:\s[^\n]*\n\s*enviad[oa]).*$', ''),
+                              r'(?is)\n\s*(atenciosamente|att\.?,?|cordialmente|abra[cç]os?)\s*[,.!]?\s*(\n.*)?$', ''),
+                            -- assinatura: "Nome | TOTVS ..." / "Nome - Analista ..."
+                            r'(?im)^[^\n]{0,60}\|\s*(totvs|suporte|cloud|fluig)[^\n]*$', ''),
+                          -- cumprimento no inicio: "Boa tarde, Antonio." / "Aecio, bom dia" / "Tudo bem? Mario,"
+                          -- (nome so com maiuscula e seguido de cumprimento ou de virgula logo apos o cumprimento,
+                          --  para nao cortar inicios como "Para isso, ...")
+                          r'(?i)^\s*((bom dia|boa tarde|boa noite|ol[aá]|oi|prezad[oa]s?|caro|cara)\b[^.!?\n]{0,60}[.!?,]?|tudo bem\s*\??|'
+                          r'(?-i:[A-ZÀ-Ú][a-zà-ú]+( [A-ZÀ-Ú][a-zà-ú]+)?)\s*,\s*(bom dia|boa tarde|boa noite|tudo bem)\s*[.!?,]?)\s*'
+                          r'((?-i:[A-ZÀ-Ú][a-zà-ú]+)\s*,\s*)?', ''),
+                        r'(?i)^\s*(espero que (esteja|estejam) (bem|bem!|bem\.)[.!]?)\s*', ''),
                       r'(?i)\b(senha|password|pwd|token|secret)\s*[:=]\s*\S+', r'\1: [REMOVIDO]'),
                     r'[\w.+-]+@[\w-]+(\.[\w-]+)+', '[EMAIL]'),
                   r'\b\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}\b', '[CNPJ]'),
@@ -86,23 +110,40 @@ comments_clean as (
               r'(\+?55\s?)?\(?\b\d{2}\)?\s?9?\d{4}[-\s]\d{4}\b', '[TELEFONE]'),
             r'\b\d{1,3}(\.\d{1,3}){3}\b', '[IP]'),
           r'[ \t]{2,}', ' ')) as body
-    from comments_raw
+    from comments_decoded
+),
+
+-- Comentario de encerramento/aviso sem conteudo tecnico (nao serve como solucao).
+classified as (
+    select
+        *,
+        is_agent and (
+            length(body) < 120
+            or (length(body) < 400 and regexp_contains(lower(body),
+                r'conforme solicitad|realizad[oa] com sucesso|foi realizad[oa]|foi conclu[ií]d|podemos (encerrar|finalizar)|'
+                r'(vou|iremos|vamos) (encerrar|finalizar)|ser[aá] encerrad|encerramento d|fic(o|amos) [aà] disposi|'
+                r'aguard(o|amos) (seu |o seu |)retorno|sem retorno|tentativa de contato|pesquisa de satisfa'))
+        ) as is_closing
+    from comments_clean
 ),
 
 ranked as (
     select
         *,
         row_number() over (partition by ticket_id order by created_at, comment_id) as pos_first,
-        if(is_agent, row_number() over (partition by ticket_id, is_agent order by created_at desc, comment_id desc), null) as pos_agent
-    from comments_clean
+        if(is_agent and not is_closing,
+           row_number() over (partition by ticket_id, (is_agent and not is_closing) order by created_at desc, comment_id desc),
+           null) as pos_agent
+    from classified
     where length(body) >= 20
 ),
 
+-- Solucao = ultimo comentario do analista com conteudo (nao encerramento).
 -- O primeiro comentario publico do Zendesk repete a descricao: fica fora das respostas.
 marked as (
-    select *, (is_agent and pos_agent = 1) as is_solution
+    select *, (pos_agent = 1) as is_solution
     from ranked
-    where pos_first > 1 or is_agent
+    where (pos_first > 1 or is_agent) and not is_closing
 ),
 
 replies_ranked as (
