@@ -1,0 +1,87 @@
+{
+  "version": "V2",
+  "defaults": {
+    "cronExpressions": ["0 0 3 ? * * *"],
+    "prepareScripts": []
+  },
+  "pipelines": [
+    {
+      "pipelineName": "datagarden_pipeline",
+      "pipelineDescription": "Processa artigos Fluig da Data Share (Zendesk KCS) para o data model agentcxfluig",
+      "outputDataModelName": "agentcxfluig",
+      "overlapDeltaMinutes": 3600,
+      "cronExpressions": ["0 0 3 ? * * *"],
+      "timeZone": "America/Sao_Paulo",
+      "processScript": "datagarden.csql",
+      "sourceEntities": {
+        "dataModels": [],
+        "stagings": []
+      },
+      "sendTo": {
+        "bigquery": {
+          "customer": true,
+          "unified": true
+        },
+        "subscriptions": {
+          "customer": false,
+          "unified": false
+        },
+        "realtime": false
+      },
+      "clear": {
+        "bigquery": {
+          "unified": true,
+          "customer": false
+        },
+        "subscriptions": {
+          "unified": false,
+          "customer": false
+        },
+        "realtime": false
+      },
+      "fanOut": true,
+      "useBatchObservability": true,
+      "useBatchSQLEfficiency": false,
+      "checkExistsDataToProcess": false
+    },
+    {
+      "pipelineName": "datagarden_tickets_pipeline",
+      "pipelineDescription": "Historico de tickets Fluig resolvidos (Zendesk, ultimos 2 anos) com solucao do analista para o data model agentcxfluigtickets",
+      "outputDataModelName": "agentcxfluigtickets",
+      "overlapDeltaMinutes": 3600,
+      "cronExpressions": ["0 0 4 ? * * *"],
+      "timeZone": "America/Sao_Paulo",
+      "processScript": "datagarden_tickets.csql",
+      "sourceEntities": {
+        "dataModels": [],
+        "stagings": []
+      },
+      "sendTo": {
+        "bigquery": {
+          "customer": true,
+          "unified": true
+        },
+        "subscriptions": {
+          "customer": false,
+          "unified": false
+        },
+        "realtime": false
+      },
+      "clear": {
+        "bigquery": {
+          "unified": true,
+          "customer": false
+        },
+        "subscriptions": {
+          "unified": false,
+          "customer": false
+        },
+        "realtime": false
+      },
+      "fanOut": true,
+      "useBatchObservability": true,
+      "useBatchSQLEfficiency": false,
+      "checkExistsDataToProcess": false
+    }
+  ]
+}

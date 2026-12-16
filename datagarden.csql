@@ -1,0 +1,32 @@
+with datagarden as (
+    select
+        stg.html_url as html_url,
+        stg.name     as name,
+        stg.title    as mdmtitle,
+        REGEXP_REPLACE(
+            REGEXP_REPLACE(stg.body, r'<[^>]+>', ' '),
+            r'\s{2,}', ' '
+        ) as body,
+        stg.mdmCounterForEntity as _counter
+    from `carol-d1ded668ce5c49e3b6b4.shd_totvs_engenhariacorporativa_baseartigoszendeskkcs.artigos` as stg
+    where lower(stg.name) like '%fluig%'
+)
+
+select
+    html_url,
+    name,
+    mdmtitle,
+    body,
+    TO_HEX(MD5(html_url)) as __mdmId,
+    _counter              as __mdmCounterForEntity,
+    ((html_url is null) or (html_url = '')) as mdmDeleted
+from (
+    select * except(ranking)
+    from (
+        select
+            row_number() over (partition by html_url ORDER BY _counter DESC) as ranking,
+            *
+        from datagarden
+    )
+    where ranking = 1
+)

@@ -1,0 +1,148 @@
+-- Data garden: historico de tickets Fluig (Zendesk) -> data model agentcxfluigtickets.
+-- Escopo: grupos com "fluig", produto Fluig no catalogo, tickets resolvidos/fechados dos
+-- ultimos 2 anos, nao ocultos ao cliente e com pelo menos uma resposta publica do analista.
+-- Conteudo: assunto, descricao, solucao (ultimo comentario publico do analista) e as 3
+-- respostas publicas anteriores. Comentarios internos (public=false) nunca entram.
+-- Dados pessoais (e-mail, CPF/CNPJ, telefone, IP, senhas) sao mascarados aqui; o backend
+-- mascara de novo antes de enviar ao modelo.
+with tickets as (
+    select
+        t.ticket_id,
+        t.ticket_subject,
+        t.description,
+        t.group_name,
+        t.type,
+        t.date_created,
+        t.date_solved,
+        t.mdmCounterForEntity as _counter
+    from `carol-d1ded668ce5c49e3b6b4.shd_totvs_engenhariacorporativa_basededadosdozendesk.zendesk_gold_tickets` as t
+    where lower(t.group_name) like '%fluig%'
+      and t.mdmDeleted = false
+      and t.ticket_status in ('solved', 'closed')
+      and timestamp(t.date_created) >= timestamp_sub(current_timestamp(), interval 730 day)
+    qualify row_number() over (partition by t.ticket_id order by t.mdmCounterForEntity desc) = 1
+),
+
+fields as (
+    select
+        f.ticket_id,
+        max(if(f.title = '_Campo L3', f.value, null))                            as campo_l3,
+        max(if(f.title = 'Catálogo Oficial | Nível 3', f.value, null))           as catalogo_n3,
+        max(if(f.title = 'Suporte Técnico - Causas', f.value, null))             as causa_st,
+        max(if(f.title = 'Onda 3 Oficial | Causas', f.value, null))              as causa_o3,
+        max(if(f.title = 'Ocultar ticket para o cliente', f.value, null))        as oculto
+    from `carol-d1ded668ce5c49e3b6b4.shd_totvs_engenhariacorporativa_basededadosdozendesk.zendesk_gold_tickets_customfields` as f
+    where f.title in ('_Campo L3', 'Catálogo Oficial | Nível 3', 'Suporte Técnico - Causas',
+                      'Onda 3 Oficial | Causas', 'Ocultar ticket para o cliente')
+      and f.ticket_id in (select ticket_id from tickets)
+    group by f.ticket_id
+),
+
+scoped as (
+    select
+        t.*,
+        coalesce(nullif(fl.campo_l3, 'X'), fl.catalogo_n3) as product,
+        coalesce(nullif(fl.causa_st, 'X'), fl.causa_o3)    as cause
+    from tickets as t
+    join fields as fl using (ticket_id)
+    where coalesce(fl.oculto, 'false') <> 'true'
+      -- Produtos Fluig do catalogo. Inclua/remova aqui (ex.: 'TOTVS Identity', 'TOTVS ECM').
+      and coalesce(nullif(fl.campo_l3, 'X'), fl.catalogo_n3) in (
+          'TOTVS Fluig', 'TOTVS Fluig Plataforma', 'TOTVS Cloud Fluig', 'My Fluig', 'Prime Fluig')
+),
+
+comments_raw as (
+    select
+        c.ticket_id,
+        c.comment_id,
+        c.created_at,
+        c.author_user_role in ('agent', 'admin') as is_agent,
+        coalesce(nullif(trim(c.plain_body), ''), regexp_replace(c.html_body, r'<[^>]+>', ' ')) as body
+    from `carol-d1ded668ce5c49e3b6b4.shd_totvs_engenhariacorporativa_basededadosdozendesk.zendesk_gold_tickets_comments` as c
+    where c.public = true
+      and c.ticket_id in (select ticket_id from scoped)
+    qualify row_number() over (partition by c.comment_id order by c._ingestionDatetime desc) = 1
+),
+
+-- Limpeza: corta historico de e-mail citado e assinatura, mascara dados pessoais.
+comments_clean as (
+    select
+        ticket_id, comment_id, created_at, is_agent,
+        trim(regexp_replace(
+          regexp_replace(
+            regexp_replace(
+              regexp_replace(
+                regexp_replace(
+                  regexp_replace(
+                    regexp_replace(
+                      regexp_replace(
+                        regexp_replace(body,
+                          r'(?is)\n\s*(em .{5,120} escreveu:|-{3,}\s*original message|-{3,}\s*mensagem original|de:\s[^\n]*\n\s*enviad[oa]).*$', ''),
+                        r'(?is)\n\s*(atenciosamente|att\.?,?|cordialmente)\s*[,.]?\s*\n.*$', ''),
+                      r'(?i)\b(senha|password|pwd|token|secret)\s*[:=]\s*\S+', r'\1: [REMOVIDO]'),
+                    r'[\w.+-]+@[\w-]+(\.[\w-]+)+', '[EMAIL]'),
+                  r'\b\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}\b', '[CNPJ]'),
+                r'\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b', '[CPF]'),
+              r'(\+?55\s?)?\(?\b\d{2}\)?\s?9?\d{4}[-\s]\d{4}\b', '[TELEFONE]'),
+            r'\b\d{1,3}(\.\d{1,3}){3}\b', '[IP]'),
+          r'[ \t]{2,}', ' ')) as body
+    from comments_raw
+),
+
+ranked as (
+    select
+        *,
+        row_number() over (partition by ticket_id order by created_at, comment_id) as pos_first,
+        if(is_agent, row_number() over (partition by ticket_id, is_agent order by created_at desc, comment_id desc), null) as pos_agent
+    from comments_clean
+    where length(body) >= 20
+),
+
+-- O primeiro comentario publico do Zendesk repete a descricao: fica fora das respostas.
+marked as (
+    select *, (is_agent and pos_agent = 1) as is_solution
+    from ranked
+    where pos_first > 1 or is_agent
+),
+
+replies_ranked as (
+    select *,
+        if(not is_solution,
+           row_number() over (partition by ticket_id, is_solution order by created_at desc, comment_id desc),
+           null) as pos_reply
+    from marked
+),
+
+agg as (
+    select
+        ticket_id,
+        max(if(is_solution, left(body, 4000), null)) as solution,
+        string_agg(
+            if(pos_reply <= 3, concat('[', if(is_agent, 'Analista', 'Cliente'), '] ', left(body, 1500)), null),
+            '\n\n' order by created_at) as replies
+    from replies_ranked
+    group by ticket_id
+)
+
+select
+    cast(s.ticket_id as string)                                   as ticketid,
+    trim(regexp_replace(regexp_replace(s.ticket_subject, r'[\w.+-]+@[\w-]+(\.[\w-]+)+', '[EMAIL]'), r'\s{2,}', ' ')) as subject,
+    left(trim(regexp_replace(regexp_replace(regexp_replace(regexp_replace(
+        regexp_replace(s.description, r'<[^>]+>', ' '),
+        r'(?i)\b(senha|password|pwd|token|secret)\s*[:=]\s*\S+', r'\1: [REMOVIDO]'),
+        r'[\w.+-]+@[\w-]+(\.[\w-]+)+', '[EMAIL]'),
+        r'\b\d{1,3}(\.\d{1,3}){3}\b', '[IP]'),
+        r'[ \t]{2,}', ' ')), 3000)                               as description,
+    a.solution                                                    as solution,
+    a.replies                                                     as replies,
+    s.product                                                     as product,
+    s.cause                                                       as cause,
+    s.group_name                                                  as groupname,
+    s.type                                                        as tickettype,
+    s.date_solved                                                 as solvedat,
+    TO_HEX(MD5(cast(s.ticket_id as string)))                      as __mdmId,
+    s._counter                                                    as __mdmCounterForEntity,
+    false                                                         as mdmDeleted
+from scoped as s
+join agg as a using (ticket_id)
+where a.solution is not null
