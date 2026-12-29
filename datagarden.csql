@@ -10,6 +10,8 @@ with datagarden as (
         stg.mdmCounterForEntity as _counter
     from `carol-d1ded668ce5c49e3b6b4.shd_totvs_engenhariacorporativa_baseartigoszendeskkcs.artigos` as stg
     where lower(stg.name) like '%fluig%'
+      -- So a Central publica: a fonte tambem traz copias do Zendesk legado e artigos internos.
+      and starts_with(stg.html_url, 'https://centraldeatendimento.totvs.com/')
 )
 
 select
